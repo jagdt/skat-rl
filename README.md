@@ -213,6 +213,75 @@ do frozen opponents. These options are mutually exclusive. Pretrained checkpoint
 load with `PPOAgent.load()` for evaluation. They omit optimizer state and do not
 support resuming the supervised optimizer/epoch counter.
 
+## Evaluating Native Checkpoints
+
+Evaluate a pretrained or native PPO checkpoint in complete games, including
+bidding, pickup/Hand, discarding, contract selection, and card play:
+
+```bash
+python -m skat_rl.training.evaluate_torch_ppo \
+  --model models/skat_pretrained_bidding_900_rating/best.pt \
+  --output-dir models/evaluation_bidding_900 \
+  --deals 100 --device cpu
+```
+
+By default this runs four matchups: the model against two random players and two
+heuristic players, plus a heuristic candidate against each of those same pairs.
+Each matchup reuses the same 100 seeded deals and places the candidate in all
+three seats, for 300 games per matchup and 1,200 games total. Opponent RNGs are
+reset for each deal/seat so they do not depend on which checkpoint is evaluated
+first. The other players can become opponents or a defender partner after bidding.
+
+The model uses evaluation mode and chooses the highest-probability legal action.
+CPU is the default; GPU evaluation requires a compatible PyTorch build. This
+runner uses the Python engine and performs one decision at a time. It does not
+train or modify checkpoints. Use full-game-trained checkpoints for meaningful
+bidding results; older incompatible observation architectures cannot be loaded.
+
+Increase `--deals` to 1000 for a larger comparison, keeping `--seed` fixed
+(default: 12345). Use a new output directory for each run; existing results are
+never overwritten. Repeat `--model` to compare checkpoints on identical deals:
+
+```bash
+python -m skat_rl.training.evaluate_torch_ppo \
+  --model models/skat_pretrained_bidding_900_rating/best.pt \
+  --model models/skat_pretrained_bidding_900_rating/last.pt \
+  --opponents heuristic --deals 1000 \
+  --output-dir models/evaluation_bidding_900_checkpoints
+```
+
+`--opponents random` or `--opponents heuristic` restricts the opposition;
+`--no-baselines` omits the heuristic candidate reference runs. Each extra model
+adds three games per deal per opponent type. Progress prints every 100 games;
+adjust with `--progress-every` (0 disables it).
+
+Results include:
+
+- `games.csv`: one row per candidate/opponent/deal/seat, with tournament score,
+  role, contract, Hand, winning bid, outcome, overbid and card points. Scores are
+  actual score-sheet points (engine reward multiplied by 100). Passed-out deals
+  have zero score and no winner or contract. `overbid` describes the declarer's
+  outcome, including when the candidate was defending.
+- `summary.json`: mean score per game, declarer frequency, role-specific win
+  rates, candidate overbid rate, passed-out rate, and contract/position breakdowns.
+  Declarer frequency includes all deals; win rates condition on the candidate's
+  role, and overbid rate conditions on its declarer games. Undefined rates are
+  `null`. Contract breakdowns include both declaring and defending that contract.
+- `config.json`: settings, package versions, checkpoint paths and SHA-256 hashes.
+
+Compare mean tournament scores and the paired score differences printed after
+the matchups. Every pair of candidates is compared against the same opposition;
+this is a comparison of replacing one seat, not a direct head-to-head match.
+Approximate 95% confidence intervals use independent per-deal averages, keeping
+the three correlated seats together. Intervals are unavailable for a single
+distinct deal and are only rough estimates for small samples. Pairwise intervals
+are exploratory and do not adjust for testing multiple checkpoints.
+
+Random players make random setup decisions too. The heuristic always picks up,
+chooses only suit/Grand, and has no dedicated Null strategy. These are useful
+baselines, but beating them does not establish a human rating. A rating cutoff
+in the preparation data describes the recorded players, not the trained model.
+
 ## Tournament Rewards
 
 Both engines and supervised labels use three-player Seeger-Fabian tournament
