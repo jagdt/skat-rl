@@ -9,6 +9,7 @@ ext_modules = [
             "src/skat_rl/cpp_engine/bindings.cpp",
             "src/skat_rl/cpp_engine/fast_skat.cpp",
         ],
+        depends=["src/skat_rl/cpp_engine/fast_skat.h"],
         cxx_std=17,
     ),
 ]

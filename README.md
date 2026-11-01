@@ -356,5 +356,10 @@ environment retains heuristic opponents and advances their turns automatically.
 After changing C++ sources, rebuild the extension before running:
 
 ```bash
-python setup.py build_ext --inplace --force
+python -m pip install --no-deps -e .
 ```
+
+This rebuilds the extension using the build dependencies declared in
+`pyproject.toml`, including `pybind11`, in an isolated build environment.
+`--no-deps` leaves the existing runtime dependencies alone. Restart any running
+Python process after rebuilding so it loads the new extension.

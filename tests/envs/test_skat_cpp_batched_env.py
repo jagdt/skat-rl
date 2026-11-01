@@ -5,6 +5,29 @@ from skat_rl._skat_cpp import FastSkatGame
 from skat_rl.engine.scoring import tournament_rewards
 from skat_rl.envs.observations import CardStatus, OBSERVATION_SPECS, index_observations
 from skat_rl.envs.skat_cpp_batched_env import SkatCppBatchedSingleAgentEnv
+from skat_rl.envs import skat_cpp_batched_env
+
+
+@pytest.mark.parametrize("full_game", [False, True])
+def test_outdated_extension_reports_rebuild_instructions(monkeypatch, full_game):
+    class OldBatchedEnv:
+        def __init__(self, *args):
+            pass
+
+        def action_dim(self):
+            return 32
+
+    monkeypatch.setattr(skat_cpp_batched_env, "BatchedFastSkatEnv", OldBatchedEnv)
+    with pytest.raises(RuntimeError, match="reports 32 actions.*requires 66.*Rebuild"):
+        SkatCppBatchedSingleAgentEnv(1, full_game=full_game)
+
+
+@pytest.mark.parametrize("full_game", [False, True])
+def test_action_space_matches_mask_width_and_full_game_model(full_game):
+    env = SkatCppBatchedSingleAgentEnv(2, full_game=full_game)
+    state = env.reset(seed=17)
+    assert env.action_space.n == 66
+    assert state["action_masks"].shape == (2, env.action_space.n)
 
 
 @pytest.mark.parametrize("learning_player", [0, 1, 2])

@@ -2,6 +2,7 @@ import numpy as np
 from gymnasium import spaces
 
 from skat_rl._skat_cpp import BatchedFastSkatEnv
+from skat_rl.engine.actions import NUM_ACTIONS
 from skat_rl.envs.observations import observation_space
 
 
@@ -31,8 +32,17 @@ class SkatCppBatchedSingleAgentEnv:
             self.fixed_declarer,
             full_game,
         )
+        action_dim = int(self.game.action_dim())
+        if action_dim != NUM_ACTIONS:
+            raise RuntimeError(
+                f"The compiled skat_rl._skat_cpp extension reports {action_dim} actions, "
+                f"but the current Python code requires {NUM_ACTIONS}. "
+                "Rebuild the outdated C++ extension in your active environment: "
+                "python -m pip install --no-deps -e . "
+                "Then restart the Python process."
+            )
         self.observation_space = observation_space()
-        self.action_space = spaces.Discrete(self.game.action_dim())
+        self.action_space = spaces.Discrete(action_dim)
 
     def reset(self, seed=None):
         if seed is None:
