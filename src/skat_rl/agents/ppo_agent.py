@@ -419,8 +419,11 @@ class PPOAgent:
         batch_size = observations["contract"].shape[0]
         minibatch_size = min(self.config.minibatch_size, batch_size)
         metrics = []
+        kl_exceeded = False
 
         for _ in range(self.config.update_epochs):
+            if kl_exceeded:
+                break
             indices = torch.randperm(batch_size, device=self.device)
 
             for start in range(0, batch_size, minibatch_size):
@@ -504,8 +507,10 @@ class PPOAgent:
                     }
                 )
 
-            if self.config.target_kl is not None and metrics[-1]["approx_kl"] > self.config.target_kl:
-                break
+                # Check every minibatch: with one epoch, a per-epoch check never fires.
+                if self.config.target_kl is not None and metrics[-1]["approx_kl"] > self.config.target_kl:
+                    kl_exceeded = True
+                    break
 
         return _mean_metrics(metrics)
 

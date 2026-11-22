@@ -20,6 +20,24 @@ def test_belief_cli_flag_is_explicit(monkeypatch):
     assert train_torch_ppo._parse_args().use_belief is True
 
 
+def test_hyperparameter_defaults_depend_on_init_model(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["train_torch_ppo"])
+    args = train_torch_ppo._parse_args()
+    assert (args.learning_rate, args.update_epochs, args.entropy_coef, args.target_kl) == (3e-4, 4, 0.01, None)
+
+    monkeypatch.setattr(sys, "argv", ["train_torch_ppo", "--init-model", "model.pt"])
+    args = train_torch_ppo._parse_args()
+    assert (args.learning_rate, args.update_epochs, args.entropy_coef, args.target_kl) == (1e-5, 1, 0.0, 0.01)
+
+    monkeypatch.setattr(sys, "argv", [
+        "train_torch_ppo", "--init-model", "model.pt", "--learning-rate", "3e-5", "--target-kl", "0",
+    ])
+    args = train_torch_ppo._parse_args()
+    assert args.learning_rate == 3e-5
+    assert args.update_epochs == 1
+    assert args.target_kl is None
+
+
 def test_training_defaults_to_full_game_with_card_play_opt_out(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["train_torch_ppo"])
     assert not train_torch_ppo._parse_args().card_play_only

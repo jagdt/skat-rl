@@ -125,6 +125,48 @@ def test_agent_update_returns_metrics_and_changes_parameters():
         minibatch_size=2,
     )
     agent = PPOAgent(config, device="cpu")
+    before = {
+        name: parameter.detach().clone()
+        for name, parameter in agent.model.state_dict().items()
+    }
+    metrics = agent.update(_tiny_rollout(config))
+
+    assert {
+        "loss",
+        "policy_loss",
+        "value_loss",
+        "entropy",
+        "approx_kl",
+        "clip_fraction",
+        "explained_variance",
+    }.issubset(metrics)
+    assert any(
+        not torch.equal(before[name], parameter)
+        for name, parameter in agent.model.state_dict().items()
+    )
+
+
+def test_agent_update_stops_within_epoch_when_target_kl_is_exceeded(monkeypatch):
+    torch.manual_seed(1)
+    config = PPOConfig(
+        action_dim=3,
+        hidden_sizes=(8,),
+        learning_rate=0.1,
+        update_epochs=1,
+        minibatch_size=1,
+        target_kl=1e-6,
+    )
+    agent = PPOAgent(config, device="cpu")
+    steps = []
+    step = agent.optimizer.step
+    monkeypatch.setattr(agent.optimizer, "step", lambda: steps.append(1) or step())
+
+    agent.update(_tiny_rollout(config))
+
+    assert 1 <= len(steps) < 4
+
+
+def _tiny_rollout(config):
     rollout = RolloutBuffer(
         rollout_steps=4,
         n_envs=1,
@@ -150,26 +192,7 @@ def test_agent_update_returns_metrics_and_changes_parameters():
         gamma=config.gamma,
         gae_lambda=config.gae_lambda,
     )
-
-    before = {
-        name: parameter.detach().clone()
-        for name, parameter in agent.model.state_dict().items()
-    }
-    metrics = agent.update(rollout.flatten())
-
-    assert {
-        "loss",
-        "policy_loss",
-        "value_loss",
-        "entropy",
-        "approx_kl",
-        "clip_fraction",
-        "explained_variance",
-    }.issubset(metrics)
-    assert any(
-        not torch.equal(before[name], parameter)
-        for name, parameter in agent.model.state_dict().items()
-    )
+    return rollout.flatten()
 
 
 def test_agent_save_and_load_round_trip(tmp_path):

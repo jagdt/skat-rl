@@ -203,11 +203,17 @@ Initialize PPO with pretrained weights:
 ```bash
 python -m skat_rl.training.train_torch_ppo \
   --init-model models/skat_pretrained/best.pt \
-  --opponent-model models/skat_pretrained/best.pt --env cpp --learning-rate 0.0001
+  --opponent-model models/skat_pretrained/best.pt --env cpp
 ```
 
 `--init-model` adopts the checkpoint's architecture and weights, while using fresh
-PPO hyperparameters and optimizer state. `--continue-model` also restores the
+PPO hyperparameters and optimizer state. It also switches to conservative
+fine-tuning defaults: learning rate `1e-5`, one update epoch, no entropy bonus,
+and `--target-kl 0.01`, checked after every minibatch. Training from scratch keeps
+`3e-4`, four epochs, entropy `0.01`, and no KL limit. Explicit options override
+either set; `--target-kl 0` disables early stopping. With the scratch settings, a
+single update on a pretrained policy reached an approximate KL of 0.1 and reduced
+its mean return against the frozen opponent from 0.21 to 0.14. `--continue-model` also restores the
 saved PPO optimizer/configuration. Both require the new observation schema, as
 do frozen opponents. These options are mutually exclusive. Pretrained checkpoints also
 load with `PPOAgent.load()` for evaluation. They omit optimizer state and do not
@@ -313,7 +319,7 @@ python -m skat_rl.training.train_torch_ppo \
   --env cpp \
   --init-model models/skat_pretrained/best.pt \
   --opponent-model models/skat_pretrained/best.pt \
-  --rollout-size 512 --learning-rate 0.0001
+  --rollout-size 512
 ```
 
 Full games begin with a random forehand and an auction. Every decision, including

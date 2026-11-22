@@ -546,19 +546,46 @@ def _parse_args():
     parser.add_argument("--transformer-ff-dim", type=int, default=1024)
     parser.add_argument("--transformer-dropout", type=float, default=0.0)
     parser.add_argument("--belief-coef", type=float, default=0.05)
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    # None means: use FINE_TUNE_DEFAULTS with --init-model, else SCRATCH_DEFAULTS.
+    parser.add_argument("--learning-rate", type=float, default=None)
     parser.add_argument("--gamma", type=float, default=0.99)
     parser.add_argument("--gae-lambda", type=float, default=0.95)
     parser.add_argument("--clip-coef", type=float, default=0.2)
     parser.add_argument("--value-coef", type=float, default=0.5)
-    parser.add_argument("--entropy-coef", type=float, default=0.01)
+    parser.add_argument("--entropy-coef", type=float, default=None)
     parser.add_argument("--max-grad-norm", type=float, default=0.5)
-    parser.add_argument("--update-epochs", type=int, default=4)
+    parser.add_argument("--update-epochs", type=int, default=None)
     parser.add_argument("--minibatch-size", type=int, default=256)
-    parser.add_argument("--target-kl", type=float, default=None)
+    parser.add_argument("--target-kl", type=float, default=None, help="Use 0 to disable KL early stopping.")
     parser.add_argument("--log-interval", type=int, default=1)
     parser.add_argument("--save-interval", type=int, default=10)
-    return parser.parse_args()
+    return _resolve_hyperparameters(parser.parse_args())
+
+
+SCRATCH_DEFAULTS = {
+    "learning_rate": 3e-4,
+    "update_epochs": 4,
+    "entropy_coef": 0.01,
+    "target_kl": None,
+}
+# Large updates destroy a pretrained policy: with the scratch defaults, one update
+# (KL ~0.1) dropped the mean return from 0.21 to 0.14, while these settings improved it.
+FINE_TUNE_DEFAULTS = {
+    "learning_rate": 1e-5,
+    "update_epochs": 1,
+    "entropy_coef": 0.0,
+    "target_kl": 0.01,
+}
+
+
+def _resolve_hyperparameters(args):
+    defaults = FINE_TUNE_DEFAULTS if args.init_model is not None else SCRATCH_DEFAULTS
+    for name, value in defaults.items():
+        if getattr(args, name) is None:
+            setattr(args, name, value)
+    if args.target_kl is not None and args.target_kl <= 0:
+        args.target_kl = None
+    return args
 
 
 def _make_env(args, env_index):
