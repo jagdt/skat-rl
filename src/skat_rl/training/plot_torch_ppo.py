@@ -1,4 +1,5 @@
 import argparse
+import bisect
 import csv
 import math
 import os
@@ -24,7 +25,6 @@ def main():
 
     episode_plot = plot_episode_logs(
         run_dir,
-        rolling_window=args.rolling_window,
         output_path=args.episode_output,
     )
     metrics_plot = plot_metrics(
@@ -40,31 +40,29 @@ def main():
         print(f"No plottable logs found in {run_dir}")
 
 
-def plot_episode_logs(run_dir, rolling_window=100, output_path=None):
+def plot_episode_logs(run_dir, output_path=None):
     episodes_path = Path(run_dir) / "episodes.csv"
-    if not episodes_path.exists():
+    metrics_path = Path(run_dir) / "metrics.csv"
+    if not episodes_path.exists() or not metrics_path.exists():
         return None
 
     rows = _read_csv(episodes_path)
-    episodes = _series(rows, "episode", default_index=True)
     returns = _series(rows, "return")
+    episode_steps = _series(rows, "global_step")
+    update_steps = _series(_read_csv(metrics_path), "total_timesteps")
 
-    if not episodes or not returns:
+    if not returns or not update_steps or len(episode_steps) != len(returns):
         return None
 
     output_path = _output_path(run_dir, output_path, EPISODE_PLOT_NAME)
-    rolling_returns = rolling_average(returns, rolling_window)
+    # Episodes are logged in completion order within a rollout, so short games
+    # cluster together; averaging whole updates avoids those artificial spikes.
+    updates, means = update_means(episode_steps, returns, update_steps)
 
     fig, ax = plt.subplots(figsize=(12, 6))
 
-    ax.plot(episodes, returns, linewidth=1.0, alpha=0.35, label="Episode return")
-    ax.plot(
-        episodes,
-        rolling_returns,
-        linewidth=2.0,
-        label=f"Rolling mean ({rolling_window} episodes)",
-    )
-    ax.set_xlabel("Episode")
+    ax.plot(updates, means, linewidth=2.0, label="Mean return per update")
+    ax.set_xlabel("PPO update")
     ax.set_ylabel("Return")
     ax.legend()
     ax.grid(True, alpha=0.3)
@@ -134,33 +132,24 @@ def plot_metrics(run_dir, output_path=None):
     return output_path
 
 
-def rolling_average(values, window):
-    if window < 1:
-        raise ValueError("rolling window must be at least 1")
+def update_means(episode_steps, returns, update_steps):
+    """Average returns of the episodes completed during each update."""
+    totals = [0.0] * len(update_steps)
+    counts = [0] * len(update_steps)
+    for step, value in zip(episode_steps, returns):
+        index = bisect.bisect_left(update_steps, step)
+        if index < len(update_steps):
+            totals[index] += value
+            counts[index] += 1
 
-    averages = []
-    total = 0.0
-    for index, value in enumerate(values):
-        total += value
-        if index >= window:
-            total -= values[index - window]
-            divisor = window
-        else:
-            divisor = index + 1
-        averages.append(total / divisor)
-
-    return averages
+    updates = [index + 1 for index, count in enumerate(counts) if count]
+    means = [totals[index] / count for index, count in enumerate(counts) if count]
+    return updates, means
 
 
 def _parse_args():
     parser = argparse.ArgumentParser(description="Plot logs from a native PyTorch PPO run.")
     parser.add_argument("run_dir", help="Training run directory containing metrics.csv and/or episodes.csv.")
-    parser.add_argument(
-        "--rolling-window",
-        type=int,
-        default=100,
-        help="Episode rolling-average window.",
-    )
     parser.add_argument(
         "--episode-output",
         help=f"Episode plot path. Defaults to <run-dir>/{EPISODE_PLOT_NAME}.",
