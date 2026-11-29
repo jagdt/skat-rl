@@ -1,4 +1,4 @@
-"""Evaluate native checkpoints in full Skat games against fixed baselines.
+"""Evaluate native checkpoints in full Skat games against baselines or other checkpoints.
 
 Each seeded deal is played three times, placing the candidate in each seat.
 Candidates share the deals, forehands and opponent random seeds. Scores use the
@@ -33,6 +33,9 @@ CI_METHOD = "normal approximation over independent deal means; three seats group
 
 
 def _opponent(name, deal_seed, seat):
+    if isinstance(name, PPOAgent):
+        # Checkpoint opponents act deterministically, so one instance can fill both seats.
+        return name
     if name == "heuristic":
         return HeuristicAgent()
     if name == "random":
@@ -43,15 +46,19 @@ def _opponent(name, deal_seed, seat):
 
 
 def play_game(candidate, opponent, deal_seed, candidate_seat):
-    """Play one complete deal; the candidate can also be a baseline agent."""
+    """Play one complete deal; the candidate can also be a baseline agent.
+
+    `opponent` is a baseline name or a loaded checkpoint controlling both other seats.
+    """
     if candidate_seat not in range(3):
         raise ValueError("candidate_seat must be 0, 1, or 2.")
     game = SkatGame()
     game.reset(seed=deal_seed, full_game=True)
     agents = [_opponent(opponent, deal_seed, seat) for seat in range(3)]
     agents[candidate_seat] = candidate
-    if isinstance(candidate, PPOAgent):
-        candidate.model.eval()
+    for agent in agents:
+        if isinstance(agent, PPOAgent):
+            agent.model.eval()
     decisions = 0
     with torch.inference_mode():
         while not game.state.terminated:
@@ -167,11 +174,11 @@ def summarize(rows):
 
 
 def paired_comparison(rows, reference_rows):
-    """Compare matching deal/seat scores, then group the differences by deal."""
+    """Compare matching opponent/deal/seat scores, then group the differences by deal."""
     def indexed(records):
-        result = {(row["deal_seed"], row["candidate_seat"]): row for row in records}
+        result = {(row.get("opponent"), row["deal_seed"], row["candidate_seat"]): row for row in records}
         if len(result) != len(records):
-            raise ValueError("Duplicate deal/seat in paired comparison.")
+            raise ValueError("Duplicate opponent/deal/seat in paired comparison.")
         return result
 
     candidate = indexed(rows)
@@ -179,7 +186,7 @@ def paired_comparison(rows, reference_rows):
     if not candidate or candidate.keys() != reference.keys():
         raise ValueError("Paired comparison requires matching, nonempty deal/seat sets.")
     differences = [
-        {"deal_seed": key[0], "score": row["score"] - reference[key]["score"]}
+        {"deal_seed": key[1], "score": row["score"] - reference[key]["score"]}
         for key, row in candidate.items()
     ]
     means = _deal_means(differences)
@@ -219,10 +226,18 @@ def evaluate(args):
     paths = [Path(path) for path in args.model]
     if not paths or len({path.resolve() for path in paths}) != len(paths):
         raise ValueError("Supply at least one checkpoint, without duplicates.")
-    if not args.opponents or len(set(args.opponents)) != len(args.opponents):
+    opponent_paths = [Path(path) for path in args.opponent_model or []]
+    if len({path.resolve() for path in opponent_paths}) != len(opponent_paths):
+        raise ValueError("Supply opponent checkpoints without duplicates.")
+    baseline_opponents = args.opponents
+    if baseline_opponents is None:
+        baseline_opponents = [] if opponent_paths else ["random", "heuristic"]
+    if len(set(baseline_opponents)) != len(baseline_opponents):
         raise ValueError("Supply distinct opponent types.")
-    if any(name not in ("random", "heuristic") for name in args.opponents):
+    if any(name not in ("random", "heuristic") for name in baseline_opponents):
         raise ValueError("Opponents must be random or heuristic.")
+    if not baseline_opponents and not opponent_paths:
+        raise ValueError("Supply at least one opponent type or opponent checkpoint.")
     output = Path(args.output_dir)
     if output.exists():
         raise FileExistsError(f"Output directory already exists: {output}. Choose a new directory.")
@@ -232,12 +247,13 @@ def evaluate(args):
     for path in paths:
         # Use absolute paths as unambiguous candidate IDs, even for equal filenames.
         label = str(path.resolve())
-        agent = PPOAgent.load(path, device=args.device)
-        agent.model.eval()
-        if agent.config.action_dim != NUM_ACTIONS:
-            raise ValueError(f"{path}: full-game evaluation requires {NUM_ACTIONS} actions.")
-        candidates[label] = agent
+        candidates[label] = _load_checkpoint(path, args.device)
         checkpoints.append({"candidate": label, "sha256": _sha256(path)})
+    opponents = {name: name for name in baseline_opponents}
+    for path in opponent_paths:
+        label = str(path.resolve())
+        opponents[label] = candidates.get(label) or _load_checkpoint(path, args.device)
+        checkpoints.append({"opponent": label, "sha256": _sha256(path)})
     if not args.no_baselines:
         candidates["heuristic"] = HeuristicAgent()
 
@@ -259,28 +275,28 @@ def evaluate(args):
     output.mkdir(parents=True, exist_ok=False)
     _write_json(output / "config.json", config)
     grouped = defaultdict(list)
-    total_games = args.deals * 3 * len(candidates) * len(args.opponents)
+    total_games = args.deals * 3 * len(candidates) * len(opponents)
     completed = 0
     started = time.monotonic()
     print(f"Evaluating {len(candidates)} candidates: {total_games} games "
           f"({args.deals} distinct deals, each in all three seats per matchup).", flush=True)
     with open(output / "games.csv", "w", newline="", encoding="utf-8") as handle:
         writer = None
-        for opponent in args.opponents:
+        for opponent_label, opponent in opponents.items():
             for label, candidate in candidates.items():
-                print(f"Candidate {label} vs two {opponent} players", flush=True)
+                print(f"Candidate {label} vs two {opponent_label} players", flush=True)
                 for deal_seed in range(args.seed, args.seed + args.deals):
                     for seat in range(3):
                         try:
                             row = play_game(candidate, opponent, deal_seed, seat)
                         except Exception as error:
                             raise RuntimeError(
-                                f"Evaluation failed: candidate={label}, opponent={opponent}, "
+                                f"Evaluation failed: candidate={label}, opponent={opponent_label}, "
                                 f"deal_seed={deal_seed}, seat={seat}. "
                                 f"Partial results are in {output / 'games.csv'}. {error}"
                             ) from error
-                        row = {"candidate": label, "opponent": opponent, **row}
-                        grouped[label, opponent].append(row)
+                        row = {"candidate": label, "opponent": opponent_label, **row}
+                        grouped[label, opponent_label].append(row)
                         if writer is None:
                             writer = csv.DictWriter(handle, fieldnames=list(row))
                             writer.writeheader()
@@ -304,7 +320,7 @@ def evaluate(args):
               f"  Passed out {_percent(metrics['passed_out_rate'])}; "
               f"overbid as declarer {_percent(metrics['overbid_rate'])}", flush=True)
     comparisons = []
-    for opponent in args.opponents:
+    for opponent in opponents:
         for label, reference in combinations(candidates, 2):
             stats = paired_comparison(grouped[label, opponent], grouped[reference, opponent])
             comparisons.append({"candidate": label, "reference": reference, "opponent": opponent, **stats})
@@ -319,9 +335,40 @@ def evaluate(args):
         "matchups": matchups,
         "comparisons": comparisons,
     }
+    if len(opponents) > 1:
+        summary.update(_overall_ranking(grouped, candidates, opponents))
     _write_json(output / "summary.json", summary)
     print(f"\nResults saved to {output}", flush=True)
     return summary
+
+
+def _overall_ranking(grouped, candidates, opponents):
+    """Pool every opponent; all candidates face the same opponents on the same deals."""
+    pooled = {label: [row for opponent in opponents for row in grouped[label, opponent]] for label in candidates}
+    overall = sorted(
+        ({"candidate": label, **summarize(rows)} for label, rows in pooled.items()),
+        key=lambda item: item["mean_score"], reverse=True,
+    )
+    print(f"\nOverall ranking over {len(opponents)} opponents:", flush=True)
+    for rank, item in enumerate(overall, start=1):
+        print(f"  {rank}. {item['candidate']}: {item['mean_score']:.2f} "
+              f"(approx. 95% CI {_interval(item['score_ci95'])})", flush=True)
+    comparisons = []
+    for label, reference in combinations(candidates, 2):
+        stats = paired_comparison(pooled[label], pooled[reference])
+        comparisons.append({"candidate": label, "reference": reference, **stats})
+        print(f"\n{label} minus {reference}, all opponents: "
+              f"{stats['mean_score_difference']:+.2f} points/game "
+              f"(paired approx. 95% CI {_interval(stats['score_difference_ci95'])})", flush=True)
+    return {"overall": overall, "overall_comparisons": comparisons}
+
+
+def _load_checkpoint(path, device):
+    agent = PPOAgent.load(path, device=device)
+    agent.model.eval()
+    if agent.config.action_dim != NUM_ACTIONS:
+        raise ValueError(f"{path}: full-game evaluation requires {NUM_ACTIONS} actions.")
+    return agent
 
 
 def parse_args(argv=None):
@@ -332,8 +379,11 @@ def parse_args(argv=None):
     parser.add_argument("--deals", type=int, default=1000,
                         help="Distinct deals per matchup, each repeated in all three seats (default: 100).")
     parser.add_argument("--seed", type=int, default=12345, help="First deal seed (default: 12345).")
-    parser.add_argument("--opponents", nargs="+", choices=("random", "heuristic"),
-                        default=["random", "heuristic"], help="Both other seats use the selected baseline.")
+    parser.add_argument("--opponents", nargs="*", choices=("random", "heuristic"), default=None,
+                        help="Baselines controlling both other seats (default: random and heuristic, "
+                             "or none when --opponent-model is given).")
+    parser.add_argument("--opponent-model", action="append",
+                        help="Checkpoint controlling both other seats; repeat for several opponents.")
     parser.add_argument("--no-baselines", action="store_true",
                         help="Skip the heuristic candidate reference runs.")
     parser.add_argument("--device", default="cpu", help="Torch device, e.g. cpu or cuda (default: cpu).")

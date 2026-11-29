@@ -319,6 +319,69 @@ class EvaluatorTests(unittest.TestCase):
         finally:
             torch.set_num_threads(previous_threads)
 
+    def test_checkpoints_play_as_opponents_and_are_ranked_over_all_opponents(self):
+        previous_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            checkpoints = []
+            for name in ("old", "new"):
+                agent = PPOAgent(PPOConfig(
+                    action_dim=66, architecture="transformer", transformer_dim=16,
+                    transformer_layers=1, transformer_heads=2, transformer_ff_dim=32,
+                ), device="cpu")
+                checkpoints.append(self.tmp_path / f"{name}.pt")
+                agent.save(checkpoints[-1])
+            output = self.tmp_path / "evaluation"
+            args = evaluate_torch_ppo.parse_args([
+                "--model", str(checkpoints[0]), "--model", str(checkpoints[1]),
+                "--opponent-model", str(checkpoints[0]), "--opponent-model", str(checkpoints[1]),
+                "--no-baselines", "--deals", "1", "--seed", "5",
+                "--output-dir", str(output), "--torch-threads", "1",
+            ])
+            with redirect_stdout(io.StringIO()):
+                summary = evaluate_torch_ppo.evaluate(args)
+
+            labels = {str(path.resolve()) for path in checkpoints}
+            with (output / "games.csv").open() as handle:
+                rows = list(csv.DictReader(handle))
+            assert len(rows) == 12
+            assert {(row["candidate"], row["opponent"]) for row in rows} == {
+                (candidate, opponent) for candidate in labels for opponent in labels
+            }
+            assert {item["candidate"] for item in summary["overall"]} == labels
+            assert all(item["games"] == 6 and item["deals"] == 1 for item in summary["overall"])
+            scores = [item["mean_score"] for item in summary["overall"]]
+            assert scores == sorted(scores, reverse=True)
+            assert len(summary["overall_comparisons"]) == 1
+            assert summary["overall_comparisons"][0]["games"] == 6
+            config = json.loads((output / "config.json").read_text())
+            assert sum("opponent" in checkpoint for checkpoint in config["checkpoints"]) == 2
+        finally:
+            torch.set_num_threads(previous_threads)
+
+    def test_opponent_checkpoints_replace_default_baseline_opponents(self):
+        def opponents(*arguments):
+            args = evaluate_torch_ppo.parse_args([
+                "--model", "a.pt", "--output-dir", str(self.tmp_path / "-".join(["out", *arguments])),
+                *arguments,
+            ])
+            seen = []
+
+            def fake_play_game(candidate, opponent, deal_seed, seat):
+                seen.append(opponent if isinstance(opponent, str) else "checkpoint")
+                raise StopIteration
+
+            self.patch_object(evaluate_torch_ppo, "_load_checkpoint", lambda path, device: object.__new__(PPOAgent))
+            self.patch_object(evaluate_torch_ppo, "_sha256", lambda path: "hash")
+            self.patch_object(evaluate_torch_ppo, "play_game", fake_play_game)
+            with redirect_stdout(io.StringIO()), self.assertRaises(RuntimeError):
+                evaluate_torch_ppo.evaluate(args)
+            return seen[0]
+
+        assert opponents() == "random"
+        assert opponents("--opponent-model", "b.pt") == "checkpoint"
+        assert opponents("--opponent-model", "b.pt", "--opponents", "heuristic") == "heuristic"
+
     def test_duplicate_checkpoint_paths_are_rejected_before_writing_results(self):
         checkpoint = self.tmp_path / "model.pt"
         output = self.tmp_path / "evaluation"

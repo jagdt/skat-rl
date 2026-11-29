@@ -261,6 +261,36 @@ python -m skat_rl.training.evaluate_torch_ppo \
 adds three games per deal per opponent type. Progress prints every 100 games;
 adjust with `--progress-every` (0 disables it).
 
+### Checkpoint Opponents
+
+Random and heuristic players are weak. To compare checkpoints against each
+other, repeat `--opponent-model`; each checkpoint then controls both other
+seats, choosing its highest-probability legal action like the candidate. Without
+an explicit `--opponents` option, no random or heuristic opponents are played.
+Add `--opponents heuristic` to include them.
+
+```bash
+python -m skat_rl.training.evaluate_torch_ppo \
+  --model models/skat_pretrained/best.pt \
+  --model models/torch_ppo_run/snapshots/update_000500.pt \
+  --model models/torch_ppo_run/snapshots/update_001000.pt \
+  --opponent-model models/skat_pretrained/best.pt \
+  --opponent-model models/torch_ppo_run/snapshots/update_000500.pt \
+  --opponent-model models/torch_ppo_run/snapshots/update_001000.pt \
+  --no-baselines --deals 300 \
+  --output-dir models/evaluation_snapshots
+```
+
+Every candidate plays every opponent on the same deals and seats. With more than
+one opponent, the run also prints an overall ranking: each candidate's mean score
+over all opponents, plus paired differences pooled across opponents.
+`summary.json` stores these as `overall` and `overall_comparisons`. The ranking
+measures relative progress within your own checkpoints and detects strategy
+cycles, such as a newer snapshot that beats the previous one but loses to an
+older one. It does not measure absolute strength. Checkpoint games are slower
+than baseline games, because every decision needs a forward pass; the matrix
+above plays 3 × 3 × 3 × 300 = 8,100 games.
+
 Results include:
 
 - `games.csv`: one row per candidate/opponent/deal/seat, with tournament score,
