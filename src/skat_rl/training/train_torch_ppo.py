@@ -28,6 +28,12 @@ def main():
             raise ValueError("--env cpp requires --opponent-model. Use --env python for heuristic opponents.")
         if args.rollout_size < 1:
             raise ValueError("--rollout-size must be at least 1")
+        if args.snapshot_interval < 0:
+            raise ValueError("--snapshot-interval must be at least 0")
+        if args.max_snapshots < 1:
+            raise ValueError("--max-snapshots must be at least 1")
+        if not 0.0 <= args.latest_opponent_prob <= 1.0:
+            raise ValueError("--latest-opponent-prob must be between 0 and 1")
     else:
         if args.n_envs < 1:
             raise ValueError("--n-envs must be at least 1")
@@ -101,8 +107,11 @@ def main():
 
         _save_config(output_dir, args, agent.config)
         if args.env == "cpp":
-            opponents = load_opponent_pool(args.opponent_model, agent.config, agent.device)
-            _train_cpp_batched(agent, envs, args, output_dir, global_step, opponents)
+            pool = OpponentPool(
+                args.opponent_model, agent.config, agent.device,
+                max_snapshots=args.max_snapshots, latest_prob=args.latest_opponent_prob,
+            )
+            _train_cpp_batched(agent, envs, args, output_dir, global_step, pool)
         else:
             _train_python(agent, envs, args, output_dir, global_step)
     finally:
@@ -249,11 +258,12 @@ def _train_python(agent, envs, args, output_dir, global_step):
     _save_episode_history(output_dir, completed_episodes)
 
 
-def _train_cpp_batched(agent, env, args, output_dir, global_step, opponents):
+def _train_cpp_batched(agent, env, args, output_dir, global_step, pool):
     completed_episodes = []
     update = 0
     rng = np.random.default_rng(args.seed)
     metrics_path = output_dir / "metrics.csv"
+    pool.save(output_dir / "pool.json")
 
     with open(metrics_path, "w", encoding="utf-8", newline="") as metrics_file:
         writer = csv.DictWriter(
@@ -282,9 +292,13 @@ def _train_cpp_batched(agent, env, args, output_dir, global_step, opponents):
                 agent,
                 env,
                 global_step,
-                opponents,
+                pool.agents,
                 rng,
+                pool.probabilities(),
             )
+            pool_ids = pool.ids
+            for episode in episodes:
+                episode["opponent"] = pool_ids[episode["opponent"]]
             completed_episodes.extend(episodes)
             metrics = agent.update(rollout)
 
@@ -312,12 +326,18 @@ def _train_cpp_batched(agent, env, args, output_dir, global_step, opponents):
             if update % args.save_interval == 0:
                 agent.save(output_dir / "model.pt")
 
+            if args.snapshot_interval and update % args.snapshot_interval == 0:
+                snapshot_path = output_dir / "snapshots" / f"update_{update:06d}.pt"
+                agent.save(snapshot_path)
+                pool.add_snapshot(snapshot_path, update)
+                pool.save(output_dir / "pool.json")
+
         agent.save(output_dir / "model.pt")
 
     _save_episode_history(output_dir, completed_episodes)
 
 
-def _collect_cpp_batched_rollout(agent, env, global_step, opponents, rng=None):
+def _collect_cpp_batched_rollout(agent, env, global_step, opponents, rng=None, opponent_probs=None):
     state = env.reset()
     use_belief = agent.config.architecture == "transformer" and agent.config.use_belief
     trajectories = {
@@ -326,7 +346,10 @@ def _collect_cpp_batched_rollout(agent, env, global_step, opponents, rng=None):
     }
     # One pool member controls both non-learning seats for a whole game.
     rng = np.random.default_rng() if rng is None else rng
-    opponent_ids = rng.integers(len(opponents), size=env.rollout_size)
+    if opponent_probs is None:
+        opponent_ids = rng.integers(len(opponents), size=env.rollout_size)
+    else:
+        opponent_ids = rng.choice(len(opponents), size=env.rollout_size, p=opponent_probs)
     completed_episodes = []
 
     while len(state["active_indices"]) > 0:
@@ -535,6 +558,61 @@ def load_opponent_pool(paths, learner_config, device=None):
     return [loaded[path] for path in paths]
 
 
+class OpponentPool:
+    """Frozen opponents with stable ids: CLI checkpoints stay, learner snapshots rotate."""
+
+    def __init__(self, paths, learner_config, device=None, max_snapshots=10, latest_prob=0.5):
+        self.learner_config = learner_config
+        self.device = device
+        self.max_snapshots = max_snapshots
+        self.latest_prob = latest_prob
+        self.history = []
+        self.members = []
+        for path, opponent in zip(paths, load_opponent_pool(paths, learner_config, device)):
+            self._add(path, opponent, snapshot=False, update=0)
+
+    @property
+    def agents(self):
+        return [member["agent"] for member in self.members]
+
+    @property
+    def ids(self):
+        return [member["id"] for member in self.members]
+
+    def add_snapshot(self, path, update):
+        self._add(path, load_frozen_opponent(path, self.learner_config, self.device), snapshot=True, update=update)
+        snapshots = [member for member in self.members if member["snapshot"]]
+        if len(snapshots) > self.max_snapshots:
+            snapshots[0]["removed_update"] = update
+            self.members.remove(snapshots[0])
+
+    def probabilities(self):
+        # The newest snapshot gets latest_prob; everything else shares the rest.
+        count = len(self.members)
+        if count == 1 or not self.members[-1]["snapshot"]:
+            return np.full(count, 1.0 / count)
+        probabilities = np.full(count, (1.0 - self.latest_prob) / (count - 1))
+        probabilities[-1] = self.latest_prob
+        return probabilities
+
+    def save(self, path):
+        records = [{key: value for key, value in member.items() if key != "agent"} for member in self.history]
+        with open(path, "w", encoding="utf-8") as pool_file:
+            json.dump(records, pool_file, indent=2)
+
+    def _add(self, path, opponent, snapshot, update):
+        member = {
+            "id": len(self.history),
+            "path": str(path),
+            "snapshot": snapshot,
+            "added_update": update,
+            "removed_update": None,
+            "agent": opponent,
+        }
+        self.history.append(member)
+        self.members.append(member)
+
+
 def _parse_args():
     parser = argparse.ArgumentParser(description="Train masked PPO from scratch with PyTorch.")
     parser.add_argument("--total-timesteps", type=int, default=10_000_000)
@@ -553,7 +631,13 @@ def _parse_args():
     checkpoint.add_argument("--init-model", help="Initialize model weights with fresh PPO hyperparameters/optimizer.")
     parser.add_argument("--opponent-model", nargs="+",
                         help="Frozen checkpoint pool (required for --env cpp). Each game samples one "
-                             "uniformly to control both other seats; repeat a path to weight it.")
+                             "to control both other seats; repeat a path to weight it.")
+    parser.add_argument("--snapshot-interval", type=int, default=500,
+                        help="Add a learner snapshot to the opponent pool every N updates (0 disables).")
+    parser.add_argument("--max-snapshots", type=int, default=10,
+                        help="Snapshots kept in the pool; the oldest is dropped, --opponent-model entries stay.")
+    parser.add_argument("--latest-opponent-prob", type=float, default=0.5,
+                        help="Share of games against the newest snapshot; other pool entries split the rest.")
     parser.add_argument("--device", default=None)
     parser.add_argument("--architecture", choices=["mlp", "transformer"], default="transformer")
     parser.add_argument("--belief", dest="use_belief", action="store_true",

@@ -359,6 +359,79 @@ def test_opponent_model_accepts_multiple_checkpoints(monkeypatch):
     assert train_torch_ppo._parse_args().opponent_model == ["a.pt", "b.pt"]
 
 
+def test_opponent_pool_rotates_snapshots_and_weights_the_newest(tmp_path):
+    config = _small_transformer_config()
+    paths = []
+    for name in ["anchor", "snap1", "snap2", "snap3"]:
+        paths.append(tmp_path / f"{name}.pt")
+        train_torch_ppo.PPOAgent(config, device="cpu").save(paths[-1])
+
+    pool = train_torch_ppo.OpponentPool([str(paths[0])], config, "cpu", max_snapshots=2, latest_prob=0.6)
+    np.testing.assert_allclose(pool.probabilities(), [1.0])
+
+    pool.add_snapshot(paths[1], update=10)
+    np.testing.assert_allclose(pool.probabilities(), [0.4, 0.6])
+    pool.add_snapshot(paths[2], update=20)
+    pool.add_snapshot(paths[3], update=30)
+
+    assert pool.ids == [0, 2, 3]
+    np.testing.assert_allclose(pool.probabilities(), [0.2, 0.2, 0.6])
+    pool.save(tmp_path / "pool.json")
+    records = json.loads((tmp_path / "pool.json").read_text())
+    assert [record["removed_update"] for record in records] == [None, 30, None, None]
+    assert [record["snapshot"] for record in records] == [False, True, True, True]
+
+
+def test_opponent_pool_stays_uniform_without_snapshots(tmp_path):
+    config = _small_transformer_config()
+    path = tmp_path / "anchor.pt"
+    train_torch_ppo.PPOAgent(config, device="cpu").save(path)
+
+    pool = train_torch_ppo.OpponentPool([str(path)] * 3, config, "cpu", latest_prob=0.9)
+
+    np.testing.assert_allclose(pool.probabilities(), [1 / 3] * 3)
+
+
+def test_cli_adds_learner_snapshots_to_opponent_pool(tmp_path, monkeypatch):
+    torch.set_num_threads(1)
+    path = tmp_path / "opponent.pt"
+    train_torch_ppo.PPOAgent(_small_transformer_config(), device="cpu").save(path)
+    monkeypatch.setattr(sys, "argv", [
+        "train_torch_ppo", "--init-model", str(path), "--opponent-model", str(path),
+        "--env", "cpp", "--card-play-only", "--rollout-size", "2", "--total-timesteps", "40",
+        "--minibatch-size", "20", "--device", "cpu", "--output-dir", str(tmp_path / "runs"),
+        "--snapshot-interval", "1", "--max-snapshots", "1",
+    ])
+
+    train_torch_ppo.main()
+
+    run = next((tmp_path / "runs").iterdir())
+    assert sorted(p.name for p in (run / "snapshots").iterdir()) == ["update_000001.pt", "update_000002.pt"]
+    records = json.loads((run / "pool.json").read_text())
+    assert [(r["id"], r["snapshot"], r["added_update"], r["removed_update"]) for r in records] == [
+        (0, False, 0, None), (1, True, 1, 2), (2, True, 2, None),
+    ]
+    with (run / "episodes.csv").open() as handle:
+        opponents = [int(row["opponent"]) for row in csv.DictReader(handle)]
+    # Update 1 only has the anchor; update 2 samples the anchor or the first snapshot.
+    assert opponents[:2] == [0, 0]
+    assert set(opponents[2:]) <= {0, 1}
+
+
+@pytest.mark.parametrize("arguments,message", [
+    (["--snapshot-interval", "-1"], "--snapshot-interval"),
+    (["--max-snapshots", "0"], "--max-snapshots"),
+    (["--latest-opponent-prob", "1.5"], "--latest-opponent-prob"),
+])
+def test_cli_rejects_invalid_pool_settings(monkeypatch, tmp_path, arguments, message):
+    monkeypatch.setattr(sys, "argv", [
+        "train_torch_ppo", "--env", "cpp", "--opponent-model", "frozen.pt",
+        "--output-dir", str(tmp_path), *arguments,
+    ])
+    with pytest.raises(ValueError, match=message):
+        train_torch_ppo.main()
+
+
 def _small_transformer_config(**overrides):
     values = dict(
         action_dim=66, architecture="transformer",

@@ -328,24 +328,36 @@ learning seat stays fixed (`--learning-player`, default 0), but its role varies.
 C++ training requires `--opponent-model`.
 Use `--env python` for heuristic opponents, which now also make setup decisions.
 
-`--opponent-model` accepts an opponent pool. At the start of each rollout, every
-game samples one checkpoint uniformly, and that checkpoint controls both other
-seats for the whole game. Repeat a path to sample it more often; it is loaded
-only once. To continue from a PPO snapshot while still facing earlier policies:
+### Opponent Pool
+
+`--opponent-model` accepts one or more checkpoints. At the start of each rollout,
+every game samples one pool member, which controls both other seats for the whole
+game. Repeat a path to sample it more often; it is loaded only once. These
+checkpoints stay in the pool for the entire run. (This is something that could be changed later to include only the pretrained checkpoint persistently.)
+
+The learner also adds itself to the pool: every `--snapshot-interval` updates
+(default 500), it saves `snapshots/update_NNNNNN.pt` in the run directory and
+adds that snapshot as an opponent. Only the newest `--max-snapshots` snapshots
+(default 10) stay in the pool; older files remain on disk for evaluation. The
+newest snapshot plays `--latest-opponent-prob` of the games (default 0.5), and all
+other pool members split the rest uniformly. Until the first snapshot exists,
+sampling is uniform. `--snapshot-interval 0` keeps the pool fixed.
 
 ```bash
 python -m skat_rl.training.train_torch_ppo \
   --env cpp \
-  --init-model models/torch_ppo_stage1/model.pt \
+  --init-model models/skat_pretrained/best.pt \
   --opponent-model models/skat_pretrained/best.pt \
-    models/torch_ppo_stage1/model.pt models/torch_ppo_stage1/model.pt \
-  --rollout-size 512
+  --rollout-size 512 --snapshot-interval 500 --max-snapshots 10 \
+  --latest-opponent-prob 0.5
 ```
 
-Here, the latest snapshot plays two thirds of the games. Mixing older policies
-reduces forgetting and strategy cycles between stages. `episodes.csv` records
-each game's pool index in the `opponent` column, so returns can be compared per
-opponent.
+Weighting the newest snapshot concentrates games on the strongest opponent;
+keeping older policies reduces forgetting and strategy cycles. Every pool member
+has a stable id. `episodes.csv` records it in the `opponent` column, and
+`pool.json` maps ids to checkpoint paths with the updates at which they were
+added and removed. Training returns change meaning as the pool changes, so
+compare snapshots with `evaluate_torch_ppo` on fixed deals.
 
 With `--card-play-only`, both engines retain the existing automatic declarer and
 trump-suit setup. Declarer selection maximizes
