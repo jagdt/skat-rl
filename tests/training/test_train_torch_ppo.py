@@ -56,7 +56,7 @@ def test_passed_out_rollouts_credit_zero_return_to_the_last_learner_action():
             return np.zeros(len(masks), dtype=np.int64), np.zeros(len(masks)), np.zeros(len(masks))
 
     env = train_torch_ppo.SkatCppBatchedSingleAgentEnv(8, full_game=True)
-    rollout, episodes, steps = train_torch_ppo._collect_cpp_batched_rollout(PassPolicy(), env, 0, PassPolicy())
+    rollout, episodes, steps = train_torch_ppo._collect_cpp_batched_rollout(PassPolicy(), env, 0, [PassPolicy()])
     assert steps == 8 and len(episodes) == 8
     assert np.all(rollout.dones == 1)
     assert np.all(rollout.rewards == 0) and np.all(rollout.returns == 0)
@@ -225,7 +225,7 @@ def test_collect_cpp_batched_rollout_collects_complete_games():
         agent,
         env,
         global_step=0,
-        opponent=train_torch_ppo.PPOAgent(config, device="cpu"),
+        opponents=[train_torch_ppo.PPOAgent(config, device="cpu")],
     )
 
     assert global_step == 20
@@ -248,7 +248,7 @@ def test_collect_cpp_batched_rollout_without_belief_skips_targets():
     agent = train_torch_ppo.PPOAgent(config, device="cpu")
 
     rollout, episodes, global_step = train_torch_ppo._collect_cpp_batched_rollout(
-        agent, env, global_step=0, opponent=train_torch_ppo.PPOAgent(config, device="cpu"),
+        agent, env, global_step=0, opponents=[train_torch_ppo.PPOAgent(config, device="cpu")],
     )
 
     assert global_step == 20
@@ -292,7 +292,7 @@ def test_fixed_opponent_collection_batches_policies_and_credits_terminal_reward(
         12, learning_player=learning_player, seed=17,
     )
     rollout, episodes, steps = train_torch_ppo._collect_cpp_batched_rollout(
-        learner, env, 7, opponent,
+        learner, env, 7, [opponent],
     )
     assert steps == 127
     assert len(episodes) == 12
@@ -312,6 +312,51 @@ def test_fixed_opponent_collection_batches_policies_and_credits_terminal_reward(
     assert (rollout.dones.reshape(12, 10)[:, :-1] == 0).all()
     assert (rollout.dones.reshape(12, 10)[:, -1] == 1).all()
     np.testing.assert_allclose(rollout.returns.reshape(12, 10), np.repeat(rewards[:, -1:], 10, axis=1))
+
+
+def test_opponent_pool_assigns_one_pool_member_per_game():
+    class CountingPolicy:
+        config = train_torch_ppo.PPOConfig(action_dim=66, architecture="transformer")
+
+        def __init__(self):
+            self.decisions = 0
+
+        def get_action_and_value(self, observations, masks):
+            self.decisions += len(masks)
+            return masks.argmax(axis=1), np.zeros(len(masks)), np.zeros(len(masks))
+
+    env = train_torch_ppo.SkatCppBatchedSingleAgentEnv(12, learning_player=0, seed=17)
+    opponents = [CountingPolicy(), CountingPolicy()]
+    expected_ids = np.random.default_rng(3).integers(2, size=12)
+
+    _, episodes, _ = train_torch_ppo._collect_cpp_batched_rollout(
+        CountingPolicy(), env, 0, opponents, np.random.default_rng(3),
+    )
+
+    counts = np.bincount(expected_ids, minlength=2)
+    assert 0 < counts[0] < 12
+    # Each card-play-only game gives the two opponent seats 20 decisions.
+    assert [opponent.decisions for opponent in opponents] == list(20 * counts)
+    assert np.bincount([episode["opponent"] for episode in episodes], minlength=2).tolist() == counts.tolist()
+
+
+def test_opponent_pool_loads_repeated_paths_once(tmp_path):
+    path = tmp_path / "opponent.pt"
+    other = tmp_path / "other.pt"
+    config = _small_transformer_config()
+    train_torch_ppo.PPOAgent(config, device="cpu").save(path)
+    train_torch_ppo.PPOAgent(config, device="cpu").save(other)
+
+    pool = train_torch_ppo.load_opponent_pool([str(path), str(other), str(path)], config, "cpu")
+
+    assert len(pool) == 3
+    assert pool[0] is pool[2]
+    assert pool[0] is not pool[1]
+
+
+def test_opponent_model_accepts_multiple_checkpoints(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["train_torch_ppo", "--opponent-model", "a.pt", "b.pt"])
+    assert train_torch_ppo._parse_args().opponent_model == ["a.pt", "b.pt"]
 
 
 def _small_transformer_config(**overrides):
@@ -378,7 +423,7 @@ def test_frozen_opponent_is_unchanged_by_ppo_training(tmp_path, supervised_check
     learner_before = {name: value.clone() for name, value in learner.model.state_dict().items()}
     env = train_torch_ppo.SkatCppBatchedSingleAgentEnv(4)
     rollout, episodes, steps = train_torch_ppo._collect_cpp_batched_rollout(
-        learner, env, 0, opponent,
+        learner, env, 0, [opponent],
     )
     assert steps == 40
     assert len(episodes) == 4
@@ -453,7 +498,7 @@ def test_fixed_opponent_cli_trains_and_saves_run(tmp_path, monkeypatch, card_pla
     assert path.read_bytes() == original
     config = json.loads((run / "config.json").read_text())
     assert config["args"]["fixed_declarer"] is None
-    assert config["args"]["opponent_model"] == str(path)
+    assert config["args"]["opponent_model"] == [str(path)]
     with (run / "metrics.csv").open() as handle:
         metrics = list(csv.DictReader(handle))
     assert int(metrics[-1]["total_timesteps"]) >= 40
@@ -461,6 +506,7 @@ def test_fixed_opponent_cli_trains_and_saves_run(tmp_path, monkeypatch, card_pla
     with (run / "episodes.csv").open() as handle:
         episodes = list(csv.DictReader(handle))
     assert sum(int(row["length"]) for row in episodes) == int(metrics[-1]["total_timesteps"])
+    assert all(row["opponent"] == "0" for row in episodes)
     if card_play_only:
         assert len(episodes) == 4
         assert all(int(row["length"]) == 10 for row in episodes)

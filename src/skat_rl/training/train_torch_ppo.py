@@ -101,8 +101,8 @@ def main():
 
         _save_config(output_dir, args, agent.config)
         if args.env == "cpp":
-            opponent = load_frozen_opponent(args.opponent_model, agent.config, agent.device)
-            _train_cpp_batched(agent, envs, args, output_dir, global_step, opponent)
+            opponents = load_opponent_pool(args.opponent_model, agent.config, agent.device)
+            _train_cpp_batched(agent, envs, args, output_dir, global_step, opponents)
         else:
             _train_python(agent, envs, args, output_dir, global_step)
     finally:
@@ -249,9 +249,10 @@ def _train_python(agent, envs, args, output_dir, global_step):
     _save_episode_history(output_dir, completed_episodes)
 
 
-def _train_cpp_batched(agent, env, args, output_dir, global_step, opponent):
+def _train_cpp_batched(agent, env, args, output_dir, global_step, opponents):
     completed_episodes = []
     update = 0
+    rng = np.random.default_rng(args.seed)
     metrics_path = output_dir / "metrics.csv"
 
     with open(metrics_path, "w", encoding="utf-8", newline="") as metrics_file:
@@ -281,7 +282,8 @@ def _train_cpp_batched(agent, env, args, output_dir, global_step, opponent):
                 agent,
                 env,
                 global_step,
-                opponent,
+                opponents,
+                rng,
             )
             completed_episodes.extend(episodes)
             metrics = agent.update(rollout)
@@ -315,13 +317,16 @@ def _train_cpp_batched(agent, env, args, output_dir, global_step, opponent):
     _save_episode_history(output_dir, completed_episodes)
 
 
-def _collect_cpp_batched_rollout(agent, env, global_step, opponent):
+def _collect_cpp_batched_rollout(agent, env, global_step, opponents, rng=None):
     state = env.reset()
     use_belief = agent.config.architecture == "transformer" and agent.config.use_belief
     trajectories = {
         int(env_index): _empty_trajectory(use_belief)
         for env_index in state["active_indices"]
     }
+    # One pool member controls both non-learning seats for a whole game.
+    rng = np.random.default_rng() if rng is None else rng
+    opponent_ids = rng.integers(len(opponents), size=env.rollout_size)
     completed_episodes = []
 
     while len(state["active_indices"]) > 0:
@@ -333,11 +338,15 @@ def _collect_cpp_batched_rollout(agent, env, global_step, opponent):
         if len(learner_rows):
             learner_actions, log_probs, values = agent.get_action_and_value(observations, action_masks)
             actions[learner_rows] = learner_actions
-        opponent_rows = np.flatnonzero(state["current_players"] != env.learning_player)
-        if len(opponent_rows):
-            actions[opponent_rows], _, _ = opponent.get_action_and_value(
-                index_observations(state["observations"], opponent_rows), state["action_masks"][opponent_rows],
+        row_opponent_ids = opponent_ids[active_indices]
+        for opponent_id, opponent in enumerate(opponents):
+            opponent_rows = np.flatnonzero(
+                (state["current_players"] != env.learning_player) & (row_opponent_ids == opponent_id)
             )
+            if len(opponent_rows):
+                actions[opponent_rows], _, _ = opponent.get_action_and_value(
+                    index_observations(state["observations"], opponent_rows), state["action_masks"][opponent_rows],
+                )
 
         for batch_index, row_index in enumerate(learner_rows):
             env_index = int(active_indices[row_index])
@@ -365,7 +374,8 @@ def _collect_cpp_batched_rollout(agent, env, global_step, opponent):
 
         global_step += len(learner_rows)
 
-        for episode_return, episode_length in zip(
+        for env_index, episode_return, episode_length in zip(
+            step_result["completed_env_indices"],
             step_result["completed_returns"],
             step_result["completed_lengths"],
         ):
@@ -374,6 +384,7 @@ def _collect_cpp_batched_rollout(agent, env, global_step, opponent):
                     "return": float(episode_return),
                     "length": int(episode_length),
                     "global_step": global_step,
+                    "opponent": int(opponent_ids[env_index]),
                 }
             )
 
@@ -515,6 +526,15 @@ def load_frozen_opponent(path, learner_config, device=None):
     return opponent
 
 
+def load_opponent_pool(paths, learner_config, device=None):
+    # Repeated paths share one loaded model but still raise its sampling weight.
+    loaded = {}
+    for path in paths:
+        if path not in loaded:
+            loaded[path] = load_frozen_opponent(path, learner_config, device)
+    return [loaded[path] for path in paths]
+
+
 def _parse_args():
     parser = argparse.ArgumentParser(description="Train masked PPO from scratch with PyTorch.")
     parser.add_argument("--total-timesteps", type=int, default=10_000_000)
@@ -531,8 +551,9 @@ def _parse_args():
     checkpoint = parser.add_mutually_exclusive_group()
     checkpoint.add_argument("--continue-model")
     checkpoint.add_argument("--init-model", help="Initialize model weights with fresh PPO hyperparameters/optimizer.")
-    parser.add_argument("--opponent-model",
-                        help="Frozen checkpoint controlling both other seats (required for --env cpp).")
+    parser.add_argument("--opponent-model", nargs="+",
+                        help="Frozen checkpoint pool (required for --env cpp). Each game samples one "
+                             "uniformly to control both other seats; repeat a path to weight it.")
     parser.add_argument("--device", default=None)
     parser.add_argument("--architecture", choices=["mlp", "transformer"], default="transformer")
     parser.add_argument("--belief", dest="use_belief", action="store_true",
@@ -620,11 +641,11 @@ def _save_episode_history(output_dir, episodes):
     if not episodes:
         return
 
+    fieldnames = ["episode", "global_step", "return", "length"]
+    if "opponent" in episodes[0]:
+        fieldnames.append("opponent")
     with open(output_dir / "episodes.csv", "w", encoding="utf-8", newline="") as episode_file:
-        writer = csv.DictWriter(
-            episode_file,
-            fieldnames=["episode", "global_step", "return", "length"],
-        )
+        writer = csv.DictWriter(episode_file, fieldnames=fieldnames)
         writer.writeheader()
         for episode_index, episode in enumerate(episodes, start=1):
             writer.writerow({"episode": episode_index, **episode})

@@ -328,6 +328,25 @@ learning seat stays fixed (`--learning-player`, default 0), but its role varies.
 C++ training requires `--opponent-model`.
 Use `--env python` for heuristic opponents, which now also make setup decisions.
 
+`--opponent-model` accepts an opponent pool. At the start of each rollout, every
+game samples one checkpoint uniformly, and that checkpoint controls both other
+seats for the whole game. Repeat a path to sample it more often; it is loaded
+only once. To continue from a PPO snapshot while still facing earlier policies:
+
+```bash
+python -m skat_rl.training.train_torch_ppo \
+  --env cpp \
+  --init-model models/torch_ppo_stage1/model.pt \
+  --opponent-model models/skat_pretrained/best.pt \
+    models/torch_ppo_stage1/model.pt models/torch_ppo_stage1/model.pt \
+  --rollout-size 512
+```
+
+Here, the latest snapshot plays two thirds of the games. Mixing older policies
+reduces forgetting and strategy cycles between stages. `episodes.csv` records
+each game's pool index in the `opponent` column, so returns can be compared per
+opponent.
+
 With `--card-play-only`, both engines retain the existing automatic declarer and
 trump-suit setup. Declarer selection maximizes
 `number_of_jacks + number_of_aces + 0.4 * number_of_tens`, breaking ties by seat.
